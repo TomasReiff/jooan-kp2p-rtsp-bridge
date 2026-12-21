@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import queue
 import random
 import shutil
 import socket
@@ -14,6 +16,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Optional
 
 from kp2p_ws_client import (
+    AudioFrame,
     Endpoint,
     Kp2pClient,
     Kp2pError,
@@ -21,14 +24,20 @@ from kp2p_ws_client import (
     PROC_FRAME_TYPE_IFRAME,
     VideoFrame,
     connect_via_uid,
+    is_placeholder_video_frame,
 )
 
 # Seconds to wait for a subprocess to exit after SIGTERM before escalating to SIGKILL.
 _PROCESS_STOP_TIMEOUT_SECS = 5
 # Seconds to wait for mediamtx to bind its RTSP port before giving up.
 _MEDIAMTX_STARTUP_TIMEOUT_SECS = 5.0
-# Fallback FPS to use when the source stream does not report one.
+# Fallback FPS to use when the source stream does not report a valid FPS.
 _DEFAULT_INPUT_FPS = 15.0
+_MIN_VALID_FPS = 1
+_MAX_VALID_FPS = 60
+_DEFAULT_AUDIO_SAMPLE_RATE = 8000
+_DEFAULT_AUDIO_CHANNELS = 1
+_AUDIO_QUEUE_MAXSIZE = 64
 _AVAILABILITY_REPORT_INTERVAL = timedelta(days=1)
 
 # NALU types that carry codec initialisation parameters (must precede every IDR).
@@ -196,6 +205,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mediamtx-host", default="127.0.0.1", help="Host of the RTSP relay to publish to.")
     parser.add_argument("--shared-mediamtx", action="store_true", help="Publish to a shared mediamtx server instead of managing one locally.")
     parser.add_argument("--ffmpeg-loglevel", default="warning")
+    parser.add_argument(
+        "--enable-audio",
+        action="store_true",
+        help="Also restream camera audio (G.711 A-law) alongside video.",
+    )
+    parser.add_argument(
+        "--audio-codec",
+        default="copy",
+        choices=["copy", "aac"],
+        help="Audio output codec when --enable-audio is enabled (default: copy).",
+    )
     parser.add_argument("--rtsp-listen-host", default="0.0.0.0", help="Host ffmpeg should bind the RTSP server to.")
     parser.add_argument("--rtsp-port", type=int, default=8554)
     parser.add_argument("--rtsp-path", default="cam3", help="RTSP path name, for example cam3.")
@@ -279,7 +299,9 @@ def print_example_config(args: argparse.Namespace) -> None:
 
 
 def resolve_input_fps(frame_fps: int) -> float:
-    return float(frame_fps) if frame_fps > 0 else _DEFAULT_INPUT_FPS
+    if _MIN_VALID_FPS <= frame_fps <= _MAX_VALID_FPS:
+        return float(frame_fps)
+    return _DEFAULT_INPUT_FPS
 
 
 def build_stream_profile(frame: VideoFrame) -> tuple[str, int, int]:
@@ -296,21 +318,27 @@ def build_packet_timestamp_bsf(frame_fps: int) -> str:
     )
 
 
-def build_ffmpeg_command(args: argparse.Namespace, codec: str, frame_fps: int) -> list[str]:
+def build_ffmpeg_command(
+    args: argparse.Namespace,
+    codec: str,
+    frame_fps: int,
+    *,
+    audio_fd: Optional[int] = None,
+    audio_sample_rate: int = _DEFAULT_AUDIO_SAMPLE_RATE,
+    audio_channels: int = _DEFAULT_AUDIO_CHANNELS,
+) -> list[str]:
     fmt = "hevc" if codec.upper() == "H265" else "h264"
     input_fps = resolve_input_fps(frame_fps)
     # Push to the local mediamtx relay on loopback.  mediamtx then serves
     # RTSP pull connections to clients on the same port.
     push_url = f"rtsp://{args.mediamtx_host}:{args.rtsp_port}/{args.rtsp_path.lstrip('/')}"
-    return [
+    command = [
         args.ffmpeg_bin,
         "-hide_banner",
         "-loglevel",
         args.ffmpeg_loglevel,
         "-fflags",
         "+genpts+nobuffer",
-        "-use_wallclock_as_timestamps",
-        "1",
         "-flags",
         "low_delay",
         "-err_detect",
@@ -321,17 +349,53 @@ def build_ffmpeg_command(args: argparse.Namespace, codec: str, frame_fps: int) -
         fmt,
         "-i",
         "pipe:0",
-        "-an",
-        "-c:v",
-        "copy",
-        "-bsf:v",
-        build_packet_timestamp_bsf(frame_fps),
-        "-f",
-        "rtsp",
-        "-rtsp_transport",
-        "tcp",
-        push_url,
     ]
+    if audio_fd is not None:
+        audio_codec = getattr(args, "audio_codec", "copy") or "copy"
+        audio_output_args = ["-c:a", "aac", "-b:a", "32k"] if audio_codec == "aac" else ["-c:a", "copy"]
+        command.extend(
+            [
+                "-thread_queue_size",
+                "256",
+                "-f",
+                "alaw",
+                "-ar",
+                str(audio_sample_rate),
+                "-ac",
+                str(audio_channels),
+                "-i",
+                f"pipe:{audio_fd}",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-bsf:v",
+                build_packet_timestamp_bsf(frame_fps),
+                *audio_output_args,
+            ]
+        )
+    else:
+        command.extend(
+            [
+                "-an",
+                "-c:v",
+                "copy",
+                "-bsf:v",
+                build_packet_timestamp_bsf(frame_fps),
+            ]
+        )
+    command.extend(
+        [
+            "-f",
+            "rtsp",
+            "-rtsp_transport",
+            "tcp",
+            push_url,
+        ]
+    )
+    return command
 
 
 class FfmpegRtspPublisher:
@@ -342,6 +406,10 @@ class FfmpegRtspPublisher:
         self.input_fps: Optional[float] = None
         self.process: Optional[subprocess.Popen[bytes]] = None
         self._stderr_thread: Optional[threading.Thread] = None
+        self._audio_queue: Optional[queue.Queue[Optional[bytes]]] = None
+        self._audio_writer_thread: Optional[threading.Thread] = None
+        self._audio_sample_rate: int = _DEFAULT_AUDIO_SAMPLE_RATE
+        self._audio_channels: int = _DEFAULT_AUDIO_CHANNELS
         self.needs_keyframe: bool = True
         # Cached parameter-set NAL units (VPS/SPS/PPS for HEVC, SPS/PPS for H.264).
         # Kept across ffmpeg restarts so that IDR frames arriving without inline
@@ -359,6 +427,20 @@ class FfmpegRtspPublisher:
     def stream_num(self) -> int:
         """1-based camera/stream number derived from the zero-based channel index."""
         return self.args.channel + 1
+
+    @property
+    def audio_enabled(self) -> bool:
+        return bool(getattr(self.args, "enable_audio", False))
+
+    def needs_restart(self, codec: str, frame_fps: int) -> bool:
+        codec = codec.upper()
+        input_fps = resolve_input_fps(frame_fps)
+        return (
+            self.process is None
+            or self.process.poll() is not None
+            or self.codec != codec
+            or self.input_fps != input_fps
+        )
 
     def _reset_parameter_sets(self) -> None:
         self._parameter_sets = b""
@@ -392,25 +474,91 @@ class FfmpegRtspPublisher:
             self._waiting_for_parameter_sets_logged = True
         return False
 
+    def _start_audio_writer(self, audio_write_fd: int) -> None:
+        audio_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=_AUDIO_QUEUE_MAXSIZE)
+        self._audio_queue = audio_queue
+
+        def writer() -> None:
+            try:
+                while True:
+                    chunk = audio_queue.get()
+                    if chunk is None:
+                        break
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(audio_write_fd, view)
+                        if written <= 0:
+                            return
+                        view = view[written:]
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(audio_write_fd)
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=writer, name="ffmpeg-audio-writer", daemon=True)
+        thread.start()
+        self._audio_writer_thread = thread
+
+    def _stop_audio_writer(self) -> None:
+        audio_queue = self._audio_queue
+        thread = self._audio_writer_thread
+        self._audio_queue = None
+        self._audio_writer_thread = None
+        if audio_queue is not None:
+            while True:
+                try:
+                    audio_queue.put_nowait(None)
+                    break
+                except queue.Full:
+                    try:
+                        audio_queue.get_nowait()
+                    except queue.Empty:
+                        break
+        if thread is not None:
+            thread.join(timeout=1.0)
+
     def ensure_started(self, codec: str, frame_fps: int) -> None:
         codec = codec.upper()
         input_fps = resolve_input_fps(frame_fps)
-        if (
-            self.process is not None
-            and self.process.poll() is None
-            and self.codec == codec
-            and self.input_fps == input_fps
-        ):
+        if not self.needs_restart(codec, frame_fps):
             return
         self.stop()
-        command = build_ffmpeg_command(self.args, codec, frame_fps)
-        self.process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            bufsize=0,
+        audio_read_fd: Optional[int] = None
+        audio_write_fd: Optional[int] = None
+        pass_fds: tuple[int, ...] = ()
+        if self.audio_enabled:
+            audio_read_fd, audio_write_fd = os.pipe()
+            pass_fds = (audio_read_fd,)
+        command = build_ffmpeg_command(
+            self.args,
+            codec,
+            frame_fps,
+            audio_fd=audio_read_fd,
+            audio_sample_rate=self._audio_sample_rate,
+            audio_channels=self._audio_channels,
         )
+        try:
+            self.process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                pass_fds=pass_fds,
+            )
+        except Exception:
+            if audio_read_fd is not None:
+                os.close(audio_read_fd)
+            if audio_write_fd is not None:
+                os.close(audio_write_fd)
+            raise
+        if audio_read_fd is not None:
+            os.close(audio_read_fd)
+        if audio_write_fd is not None:
+            self._start_audio_writer(audio_write_fd)
         self._stderr_thread = _start_stream_logger(
             self.process.stderr,
             lambda line: f"stream={self.stream_num} ffmpeg_stderr={line}",
@@ -421,10 +569,41 @@ class FfmpegRtspPublisher:
         self._session_count += 1
         self._has_written = False
         self._waiting_for_parameter_sets_logged = False
+        audio_info = (
+            f" audio=on audio_codec={getattr(self.args, 'audio_codec', 'copy')}"
+            if self.audio_enabled
+            else ""
+        )
         log_event(
-            f"stream={self.stream_num} ffmpeg_started codec={codec} input_fps={input_fps:g} "
+            f"stream={self.stream_num} ffmpeg_started codec={codec} input_fps={input_fps:g}{audio_info} "
             f"rtsp_url={rtsp_listen_url(self.args)}"
         )
+
+    def write_audio_frame(self, frame: AudioFrame) -> None:
+        if not self.audio_enabled or not frame.payload:
+            return
+        if self.process is None:
+            if 8000 <= frame.sample_rate <= 48000:
+                self._audio_sample_rate = frame.sample_rate
+            if 1 <= frame.channels <= 2:
+                self._audio_channels = frame.channels
+            return
+        if self.needs_keyframe or self.process.poll() is not None:
+            return
+        audio_queue = self._audio_queue
+        if audio_queue is None:
+            return
+        try:
+            audio_queue.put_nowait(frame.payload)
+        except queue.Full:
+            try:
+                audio_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                audio_queue.put_nowait(frame.payload)
+            except queue.Full:
+                pass
 
     def write(self, payload: bytes) -> None:
         if self.process is None or self.process.stdin is None:
@@ -471,6 +650,8 @@ class FfmpegRtspPublisher:
         self.write(payload)
 
     def stop(self) -> None:
+        self._stop_audio_writer()
+        self.needs_keyframe = True
         if self.process is None:
             return
         self.availability.mark_unavailable()
@@ -606,6 +787,7 @@ def run_source_session(
     expected_profile: tuple[str, int, int] | None = None
     locked_fps: int | None = None
     last_dropped_profile: tuple[str, int, int] | None = None
+    placeholder_logged = False
     client = Kp2pClient(config.endpoint, timeout=config.timeout)
     try:
         client.connect()
@@ -617,10 +799,23 @@ def run_source_session(
         while True:
             availability.observe()
             frame = client.recv_media()
+            if isinstance(frame, AudioFrame):
+                if frame.channel == config.channel and getattr(publisher, "audio_enabled", False):
+                    publisher.write_audio_frame(frame)
+                continue
             if not isinstance(frame, VideoFrame):
                 continue
             if frame.channel != config.channel:
                 continue
+            if is_placeholder_video_frame(frame):
+                if not placeholder_logged:
+                    log_event(
+                        f"stream={stream_num} source_frame_dropped reason=nvr_placeholder "
+                        f"codec={frame.codec} width={frame.width} height={frame.height} fps={frame.fps}"
+                    )
+                    placeholder_logged = True
+                continue
+            placeholder_logged = False
             frame_profile = build_stream_profile(frame)
             if expected_profile is not None and frame_profile != expected_profile:
                 if last_dropped_profile != frame_profile:
@@ -634,18 +829,26 @@ def run_source_session(
                     last_dropped_profile = frame_profile
                 continue
             last_dropped_profile = None
-            if publisher.needs_keyframe:
+            target_fps = locked_fps if locked_fps is not None else frame.fps
+            needs_restart_fn = getattr(publisher, "needs_restart", None)
+            needs_keyframe = publisher.needs_keyframe or (
+                needs_restart_fn is not None and needs_restart_fn(frame.codec, target_fps)
+            )
+            if needs_keyframe:
                 if not publisher.can_publish_keyframe(frame):
                     continue
-                expected_profile = frame_profile
-                locked_fps = frame.fps
-            publisher.ensure_started(frame.codec, locked_fps if locked_fps is not None else frame.fps)
-            if publisher.needs_keyframe:
+                if expected_profile is None:
+                    expected_profile = frame_profile
+                    locked_fps = frame.fps
+                    target_fps = frame.fps
+                publisher.ensure_started(frame.codec, target_fps)
                 publisher.needs_keyframe = False
                 log_event(
                     f"stream={stream_num} source_keyframe=ok codec={frame.codec} width={frame.width} "
                     f"height={frame.height} fps={frame.fps}"
                 )
+            else:
+                publisher.ensure_started(frame.codec, target_fps)
             publisher.write_video_frame(frame)
     finally:
         try:
@@ -678,7 +881,14 @@ def main() -> int:
             log_event(f"stream={stream_num} mediamtx_status=found path={args.mediamtx_bin}")
         log_event(
             f"stream={stream_num} ffmpeg_command="
-            + subprocess.list2cmdline(build_ffmpeg_command(args, "H265", int(_DEFAULT_INPUT_FPS)))
+            + subprocess.list2cmdline(
+                build_ffmpeg_command(
+                    args,
+                    "H265",
+                    int(_DEFAULT_INPUT_FPS),
+                    audio_fd=3 if args.enable_audio else None,
+                )
+            )
         )
         return 0
 
@@ -721,6 +931,7 @@ def main() -> int:
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
+                publisher.stop()
                 availability.mark_unavailable()
                 delay = reconnect_delay_for_error(
                     args.reconnect_delay,

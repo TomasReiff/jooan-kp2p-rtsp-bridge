@@ -393,6 +393,20 @@ def convert_length_prefixed_to_annexb(payload: bytes, length_size: int = 4) -> O
     return bytes(converted) if converted else None
 
 
+NVR_PLACEHOLDER_X264_MARKER = b"x264 - core "
+
+
+def locate_video_payload_start(payload: bytes, start: int) -> int:
+    max_probe = min(16, max(0, len(payload) - start))
+    for prefix_skip in range(max_probe + 1):
+        candidate = payload[start + prefix_skip :]
+        if candidate.startswith(b"\x00\x00\x00\x01") or candidate.startswith(b"\x00\x00\x01"):
+            return start + prefix_skip
+        if convert_length_prefixed_to_annexb(candidate) is not None:
+            return start + prefix_skip
+    return start
+
+
 def normalize_video_payload(payload: bytes, start: int) -> bytes:
     max_probe = min(16, max(0, len(payload) - start))
     for prefix_skip in range(max_probe + 1):
@@ -404,6 +418,17 @@ def normalize_video_payload(payload: bytes, start: int) -> bytes:
             return converted
     annexb_start = find_annexb_start(payload, start)
     return payload[annexb_start:]
+
+
+def is_placeholder_video_frame(frame: VideoFrame) -> bool:
+    """Return True for static x264 H.264 704x480 placeholder frames injected by the NVR."""
+    return (
+        frame.frame_type == PROC_FRAME_TYPE_IFRAME
+        and frame.codec.upper() == "H264"
+        and frame.width == 704
+        and frame.height == 480
+        and NVR_PLACEHOLDER_X264_MARKER in frame.payload[:1024]
+    )
 
 
 def iter_annexb_nal_units(payload: bytes, max_units: int = 8) -> list[bytes]:
@@ -428,8 +453,8 @@ def iter_annexb_nal_units(payload: bytes, max_units: int = 8) -> list[bytes]:
 
 
 def detect_codec_from_annexb(payload: bytes) -> Optional[str]:
-    h264_markers = {0x65, 0x61, 0x41, 0x67, 0x68, 0x06, 0x09}
-    h265_markers = {0x26, 0x28, 0x02, 0x40, 0x42, 0x44, 0x4E, 0x50}
+    h264_markers = {0x65, 0x61, 0x41, 0x21, 0x67, 0x68, 0x06, 0x09}
+    h265_markers = {0x26, 0x28, 0x2A, 0x02, 0x40, 0x42, 0x44, 0x4E, 0x50}
     h264_score = 0
     h265_score = 0
     for nal in iter_annexb_nal_units(payload):
@@ -494,7 +519,11 @@ def parse_video_frame(payload: bytes, timestamp_ms: int) -> Optional[VideoFrame]
     offset += 24
     if len(payload) < offset:
         return None
-    video_payload = normalize_video_payload(slice_declared_frame_payload(payload, frame_start, offset, declared_length), 0)
+    data_offset = locate_video_payload_start(payload, offset)
+    video_payload = normalize_video_payload(
+        slice_declared_frame_payload(payload, frame_start, data_offset, declared_length),
+        0,
+    )
     detected_codec = detect_codec_from_annexb(video_payload)
     if detected_codec is not None:
         codec = detected_codec
@@ -803,7 +832,9 @@ class Kp2pClient:
 
     def recv_media(self) -> Optional[VideoFrame | AudioFrame]:
         self._maybe_send_ping()
-        payload = self._recv_inner_payload()
+        cmd, _, _, _, payload = self._recv_iot_packet()
+        if cmd not in {IOT_LINK_CMD_DATA, IOT_LINK_CMD_DATA_PRIOR}:
+            return None
         magic = int.from_bytes(payload[0:4], "little") if len(payload) >= 4 else -1
         if magic not in {PROC_FRAME_MAGIC, PROC_FRAME_MAGIC2, APP_PROTO_MAGIC}:
             return None
@@ -832,6 +863,7 @@ class Kp2pClient:
 
     def _recv_iot_packet(self) -> tuple[int, int, int, int, bytes]:
         while True:
+            self._maybe_send_ping()
             opcode, payload = self.ws.recv()  # type: ignore[union-attr]
             if opcode != 0x2:
                 continue
@@ -840,12 +872,12 @@ class Kp2pClient:
             if payload == ARQ_OPEN_CONN_RES:
                 continue
             cmd, ticket, sid, ecode, inner = parse_iot_header(payload)
-            if cmd == IOT_LINK_CMD_PONG:
-                continue
+            if cmd == IOT_LINK_CMD_PING:
+                self._send_iot(IOT_LINK_CMD_PONG, inner, ticket=ticket)
             return cmd, ticket, sid, ecode, inner
 
-    def _send_iot(self, cmd: int, payload: bytes) -> None:
-        packet = build_iot_header(cmd, 0, self.endpoint.sid, payload)
+    def _send_iot(self, cmd: int, payload: bytes, ticket: int = 0) -> None:
+        packet = build_iot_header(cmd, ticket, self.endpoint.sid, payload)
         transport_header = TRANSPORT_MAGIC + pack_u32(len(packet))
         self.ws.send_binary(transport_header)  # type: ignore[union-attr]
         self.ws.send_binary(packet)  # type: ignore[union-attr]

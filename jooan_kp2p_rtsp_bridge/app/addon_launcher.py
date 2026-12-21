@@ -55,6 +55,8 @@ class CameraConfig:
     stream_id: int
     rtsp_port: int
     rtsp_path: str
+    audio: bool = False
+    audio_codec: str = "copy"
 
 
 def default_options() -> dict:
@@ -145,6 +147,8 @@ def _as_bool(value: object, default: bool = False) -> bool:
 
 def build_camera_configs(options: dict) -> list[CameraConfig]:
     cameras: list[CameraConfig] = []
+    global_audio = _as_bool(options.get("audio", False), False)
+    global_audio_codec = str(options.get("audio_codec", "copy") or "copy")
     raw_cameras = options.get("cameras", [])
     if isinstance(raw_cameras, list):
         for raw_camera in raw_cameras:
@@ -161,6 +165,8 @@ def build_camera_configs(options: dict) -> list[CameraConfig]:
                     stream_id=_as_int(raw_camera.get("stream_id"), 0),
                     rtsp_port=_as_int(raw_camera.get("rtsp_port"), 8551 + channel),
                     rtsp_path=str(raw_camera.get("rtsp_path", f"cam{channel + 1}")),
+                    audio=_as_bool(raw_camera.get("audio", global_audio), global_audio),
+                    audio_codec=str(raw_camera.get("audio_codec", global_audio_codec) or global_audio_codec),
                 )
             )
         if cameras:
@@ -177,6 +183,8 @@ def build_camera_configs(options: dict) -> list[CameraConfig]:
                 stream_id=_as_int(options.get(f"camera_{index}_stream_id"), 0),
                 rtsp_port=_as_int(options.get(f"camera_{index}_rtsp_port"), 8550 + index),
                 rtsp_path=str(options.get(f"camera_{index}_rtsp_path", f"cam{index}")),
+                audio=_as_bool(options.get(f"camera_{index}_audio", global_audio), global_audio),
+                audio_codec=str(options.get(f"camera_{index}_audio_codec", global_audio_codec) or global_audio_codec),
             )
         )
     return cameras
@@ -212,6 +220,8 @@ def build_bridge_command(options: dict, camera: CameraConfig) -> list[str]:
         "--camera-name",
         f"cam{camera.channel + 1}",
     ]
+    if camera.audio:
+        command.extend(["--enable-audio", "--audio-codec", camera.audio_codec])
     if options.get("use_uid", False):
         command.extend(["--uid", str(options.get("uid", ""))])
     else:

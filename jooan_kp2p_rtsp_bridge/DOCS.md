@@ -25,6 +25,8 @@ This repository ships both a **Home Assistant add-on** and a **plain Docker cont
 - `reconnect_delay`: Delay before retrying if a bridge process fails.
 - `unavailable_stream_reconnect_delay`: Delay before retrying a channel that reports `result=-40` / unavailable.
 - `ffmpeg_loglevel`: FFmpeg log verbosity.
+- `audio`: Optional global default (`false` by default). Keep disabled for video-only restreaming; set `true` to also restream G.711 A-law camera audio.
+- `audio_codec`: Optional global audio output codec when `audio` is enabled: `copy` (default, zero-CPU `PCMA/8000`) or `aac`.
 - `cameras`: List of camera bridge definitions.
 
 ### Camera list
@@ -36,6 +38,8 @@ Each item in `cameras` has:
 - `stream_id`: `0` = main stream, `1` = substream
 - `rtsp_port`: Shared RTSP port to expose. All enabled cameras should use the same port.
 - `rtsp_path`: RTSP path to expose
+- `audio`: Optional per-camera override to enable/disable audio restreaming (defaults to `false`).
+- `audio_codec`: Optional per-camera override (`copy` or `aac`).
 
 If the device returns `Open stream failed with result=-40`, that channel is usually unavailable on the DVR. The bridge now backs off much longer before retrying that camera so it does not flood the device with failed reconnects.
 

@@ -103,6 +103,18 @@ class AddonLauncherOptionsTests(unittest.TestCase):
         self.assertIn("--mediamtx-host", command)
         self.assertIn("127.0.0.1", command)
         self.assertEqual(command[command.index("--rtsp-port") + 1], "8554")
+        self.assertNotIn("--enable-audio", command)
+
+    def test_build_bridge_command_includes_audio_flags_when_enabled(self) -> None:
+        options = addon_launcher.default_options()
+        options["cameras"][0]["audio"] = True
+        options["cameras"][0]["audio_codec"] = "aac"
+        camera = addon_launcher.build_camera_configs(options)[0]
+
+        command = addon_launcher.build_bridge_command(options, camera)
+
+        self.assertIn("--enable-audio", command)
+        self.assertEqual(command[command.index("--audio-codec") + 1], "aac")
 
     def test_build_shared_mediamtx_config_contains_all_paths(self) -> None:
         cameras = [
